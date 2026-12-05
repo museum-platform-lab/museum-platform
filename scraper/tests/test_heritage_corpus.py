@@ -17,8 +17,14 @@ import os
 import sys
 import unittest
 import tempfile
+import shutil
 import json
 import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from requests import Response
 
 # Add scraper to sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -32,6 +38,7 @@ from heritage_corpus.state_manager import CorpusStateManager
 from heritage_corpus.source_registry import SourceRegistry
 from heritage_corpus.storage import CorpusStorage
 from heritage_corpus.models import ParsedDocument
+from heritage_corpus.crawler import HeritageCorpusCrawler
 
 
 MOCK_ARTICLE_HTML = """
@@ -125,6 +132,95 @@ MOCK_HUB_HTML = """
 
 
 class TestHeritageCorpus(unittest.TestCase):
+    def test_partial_reprocess_preserves_other_documents(self):
+        source = Path(__file__).resolve().parents[1] / "heritage_corpus/data/raw_documents"
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copytree(source, Path(tmp) / "raw_documents")
+            crawler = HeritageCorpusCrawler(output_dir=tmp, state_db=str(Path(tmp) / "state.db"))
+            try:
+                crawler.reprocess_local()
+                files = list(Path(tmp).glob("*.jsonl"))
+
+                def rows(path):
+                    return sorted(path.read_text(encoding="utf-8").splitlines())
+
+                before = {path: rows(path) for path in files}
+                parsed = before[Path(tmp) / "parsed_documents.jsonl"]
+                self.assertGreater(len(parsed), 1)
+                target = json.loads(parsed[0])["doc_id"]
+                for targets in ([target], [target], ["missing"]):
+                    crawler.reprocess_local(targets)
+                    self.assertEqual(before, {path: rows(path) for path in files})
+            finally:
+                crawler.state.close()
+
+    def test_crawl_and_inventory_with_offline_http(self):
+        base = "https://baotanglichsu.vn"
+        sitemap = base + "/Sitemap.aspx"
+        hub = base + "/vi/Articles/1001/bao-vat-quoc-gia"
+        article = hub.rsplit("/", 1)[0] + "/73800/fixture.html"
+        malformed = article.replace("73800", "73801")
+        limited = article.replace("73800", "73802")
+        body = "Text before a nested paragraph."
+        pages = {
+            sitemap: f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>{hub}</loc></url></urlset>',
+            hub: "".join(f'<a href="{url}">Fixture</a>' for url in (article, malformed, limited)),
+            article: f'<div class="article-detail">{body}<p>Middle block.</p>Trailing text.</div>',
+            malformed: "<html>No article container</html>",
+            limited: "",
+            base + "/vi": "<html/>",
+            base + "/en": "<html/>",
+            base + "/robots.txt": "User-agent: *\nAllow: /",
+        }
+
+        def http_get(url, **kwargs):
+            response = Response()
+            response.status_code = 429 if url == limited else 200
+            response._content = pages[url].encode()
+            if url == limited:
+                response.headers["Retry-After"] = "120"
+            return response
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            previous_worker = CorpusStateManager(str(root / "queue.db"))
+            live_url = article.replace("73800", "73803")
+            try:
+                for url, lease in ((sitemap, -1), (live_url, 3600)):
+                    previous_worker.add_to_queue(url, "VNMH", "SITEMAP" if url == sitemap else "ARTICLE")
+                    self.assertEqual(previous_worker.get_next_batch(lease_seconds=lease)[0]["url"], url)
+            finally:
+                previous_worker.close()
+            crawler = HeritageCorpusCrawler(output_dir=directory, state_db=str(root / "queue.db"),
+                                           seed_urls=[sitemap], rate_limit_delay=0)
+            try:
+                before = datetime.now(timezone.utc)
+                with patch.object(crawler.adapter.session, "get", side_effect=http_get):
+                    self.assertEqual(crawler.generate_url_inventory()["articles"], 3)
+                    manifest = crawler.run()
+                self.assertEqual(manifest.status, "COMPLETED", manifest.config)
+                self.assertEqual((manifest.quarantined_urls, manifest.failed_urls), (1, 1))
+                self.assertTrue(crawler.state.is_visited(article))
+                statuses = dict(crawler.state.conn.execute("SELECT url, status FROM crawl_queue"))
+                self.assertEqual(statuses[malformed], "quarantined")
+                self.assertEqual(statuses[limited], "queued")
+                self.assertEqual(statuses[live_url], "processing")
+                retry_at, = crawler.state.conn.execute(
+                    "SELECT next_retry_at FROM crawl_queue WHERE url = ?", (limited,)).fetchone()
+                self.assertGreaterEqual((datetime.fromisoformat(retry_at) - before).total_seconds(), 120)
+                docs = [json.loads(line) for line in (root / "parsed_documents.jsonl").read_text("utf8").splitlines()]
+                self.assertEqual(len(docs), 2)
+                by_url = {doc["canonical_url"]: doc for doc in docs}
+                self.assertEqual(by_url[article]["canonical_clean_text"], body + "\n\nMiddle block.\n\nTrailing text.")
+                self.assertEqual(by_url[malformed]["validation_status"], "PARSE_FAILED")
+                chunks = [json.loads(line) for line in (root / "document_sections.jsonl").read_text("utf8").splitlines()]
+                self.assertEqual({chunk["doc_id"] for chunk in chunks}, {by_url[article]["doc_id"]})
+                for doc in docs:
+                    archive = root / "raw_documents" / doc["doc_id"] / (doc["content_hash"] + ".json")
+                    self.assertEqual(json.loads(archive.read_text("utf8"))["raw_html"], pages[doc["canonical_url"]])
+            finally:
+                crawler.state.close()
+
 
     def test_url_normalization_and_deduplication(self):
         base = "https://baotanglichsu.vn"
@@ -226,7 +322,8 @@ class TestHeritageCorpus(unittest.TestCase):
     def test_kg_candidate_edges(self):
         url = "https://baotanglichsu.vn/vi/Articles/1001/73800/thap.html"
         doc, sections, _, _ = VNMHParser.parse_article(MOCK_ARTICLE_HTML, url, "2026-11-09T16:00:00Z")
-        mentions, edges = KGPreparer.extract_kg_candidates(doc)
+        chunks = RAGPreparer.prepare_chunks(doc, sections)
+        mentions, edges = KGPreparer.extract_kg_candidates(doc, chunks)
 
         # Check entity mentions
         entity_types = {m.entity_type for m in mentions}
@@ -241,7 +338,10 @@ class TestHeritageCorpus(unittest.TestCase):
         self.assertIn("CURRENTLY_HELD_BY", rel_types)
         self.assertIn("ASSOCIATED_WITH_CULTURE", rel_types)
         self.assertIn("DISCOVERED_AT", rel_types)
-        self.assertIn("CREATED_BY", rel_types)
+        self.assertNotIn("CREATED_BY", rel_types)
+        authors = [e for e in edges if e.relation_type == "AUTHORED_BY"]
+        self.assertEqual([(e.source_entity_type, e.target_entity) for e in authors],
+                         [("DOCUMENT", doc.author)])
 
         # Epistemic status & Review Status
         for e in edges:

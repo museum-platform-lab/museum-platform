@@ -13,6 +13,8 @@ public interface ArtifactRepository extends JpaRepository<Artifact, Long> {
     // Tìm hiện vật còn active theo ID
     Optional<Artifact> findByIdAndStatus(Long id, Integer status);
 
+    Optional<Artifact> findByIdAndApprovalStatusAndStatus(Long id, String approvalStatus, Integer status);
+
     // Lấy toàn bộ hiện vật theo trạng thái xóa mềm
     List<Artifact> findAllByStatus(Integer status);
 

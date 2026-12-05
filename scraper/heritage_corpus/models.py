@@ -11,6 +11,7 @@ import json
 
 
 SCHEMA_VERSION = "2.0.0"
+VNMH_PARSER_VERSION = "vnmh_v2.1"
 
 
 @dataclass
@@ -50,7 +51,7 @@ class CrawlManifest:
     fetched_articles: int = 0
     corpus_version: str = "2.0.0"
     schema_version: str = SCHEMA_VERSION
-    parser_version: str = "vnmh_v2"
+    parser_version: str = VNMH_PARSER_VERSION
     config: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -115,7 +116,7 @@ class ParsedDocument:
     heading_hierarchy: List[Dict[str, Any]] = field(default_factory=list)
     content_hash: str = ""
     retrieved_at: str = ""
-    parser_version: str = "vnmh_v2"
+    parser_version: str = VNMH_PARSER_VERSION
     schema_version: str = SCHEMA_VERSION
     validation_status: str = "VALIDATED"  # VALIDATED, QUARANTINED, PARSE_FAILED
     quarantine_reasons: List[str] = field(default_factory=list)
@@ -279,6 +280,7 @@ class QualityReport:
     legacy_match_candidate_count: int
     failure_count: int
     quarantine_count: int
+    ontology_violations: Dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

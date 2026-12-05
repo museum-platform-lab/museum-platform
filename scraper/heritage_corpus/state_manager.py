@@ -194,8 +194,10 @@ class CorpusStateManager:
                     ON CONFLICT(url) DO UPDATE SET
                         status = CASE WHEN excluded.status = 'queued' AND crawl_queue.status IN ('completed', 'failed', 'skipped_lang') AND ? THEN 'queued' ELSE crawl_queue.status END,
                         priority = MAX(crawl_queue.priority, excluded.priority),
-                        updated_at = CURRENT_TIMESTAMP;
-                """, (url, source_id, page_type, depth, priority, 1 if force_refresh else 0))
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE excluded.priority > crawl_queue.priority
+                       OR (? AND crawl_queue.status IN ('completed', 'failed', 'skipped_lang'));
+                """, (url, source_id, page_type, depth, priority, force_refresh, force_refresh))
                 return cur.rowcount > 0
             except sqlite3.Error:
                 return False
@@ -223,6 +225,7 @@ class CorpusStateManager:
 
         with self.conn:
             # 1. Check earliest future retry to inform caller if queue is currently waiting
+            self.conn.execute("BEGIN IMMEDIATE")
             cur = self.conn.cursor()
             cur.execute("""
                 SELECT MIN(next_retry_at) as earliest_wait

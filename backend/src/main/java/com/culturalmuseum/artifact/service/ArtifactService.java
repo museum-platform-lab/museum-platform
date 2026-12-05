@@ -7,7 +7,9 @@ import com.culturalmuseum.artifact.entity.Artifact;
 import com.culturalmuseum.artifact.repository.ArtifactRepository;
 import com.culturalmuseum.auth.entity.User;
 import com.culturalmuseum.auth.repository.UserRepository;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -50,11 +52,9 @@ public class ArtifactService {
 
     // READ ARTIFACT BY ID (Active & APPROVED only - For Public View)
     public ArtifactResponse getPublicArtifactById(Long id) {
-        Artifact artifact = findActiveArtifactById(id);
-        if (!APPROVED.equals(artifact.getApprovalStatus())) {
-            throw new RuntimeException("Artifact not found or not yet approved");
-        }
-        return ArtifactResponse.fromEntity(artifact);
+        return artifactRepository.findByIdAndApprovalStatusAndStatus(id, APPROVED, STATUS_ACTIVE)
+                .map(ArtifactResponse::fromEntity)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Artifact not found"));
     }
 
     // CONTRIBUTE ARTIFACT (For Logged-in Users)

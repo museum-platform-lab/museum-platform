@@ -9,11 +9,11 @@ import hashlib
 import re
 import urllib.parse
 from typing import Dict, Any, List, Optional, Tuple, Set
-from bs4 import BeautifulSoup, Tag, NavigableString
+from bs4 import BeautifulSoup, Comment, Tag, NavigableString
 
 from .models import (
     ParsedDocument, DocumentSection, DocumentLink, MediaMetadata,
-    MetadataEvidence
+    MetadataEvidence, VNMH_PARSER_VERSION
 )
 from .url_normalizer import URLNormalizer
 
@@ -23,7 +23,7 @@ STOPWORDS_VI_EN = {"từ", "của", "và", "the", "of", "and", "in", "at", "s", 
 
 
 class VNMHParser:
-    PARSER_VERSION = "vnmh_v2"
+    PARSER_VERSION = VNMH_PARSER_VERSION
 
     @classmethod
     def extract_clean_text(cls, html_text: str) -> str:
@@ -206,33 +206,36 @@ class VNMHParser:
     @classmethod
     def _extract_leaf_blocks(cls, container: Tag) -> List[str]:
         """
-        P2-19 Fix: Traverses only leaf block elements.
-        If a block tag contains child block tags, its own text is NOT extracted directly.
-        Only innermost leaf blocks are extracted, preventing duplicate text concatenation.
+        Read each text node once, preserving text on both sides of nested blocks.
         """
         leaves: List[str] = []
 
-        def recurse(node: Tag):
-            if not isinstance(node, Tag):
-                return
-            # If node is a block tag and has no child block tags
-            has_child_blocks = any(c.name in BLOCK_TAGS for c in node.find_all(BLOCK_TAGS))
-            if node.name in BLOCK_TAGS and not has_child_blocks:
-                text = node.get_text(separator=" ", strip=True)
-                if text and len(text) > 1:
-                    leaves.append(text)
-            else:
-                for child in node.children:
-                    if isinstance(child, Tag):
-                        recurse(child)
+        fragments: List[str] = []
+        boundaries = BLOCK_TAGS | {"br", "div", "section", "table", "ul", "ol"}
 
-        recurse(container)
-        # If no leaf block elements were found (e.g. bare text with <br>), extract stripped paragraphs
-        if not leaves:
-            for line in container.get_text(separator="\n", strip=True).splitlines():
-                line = line.strip()
-                if line and len(line) > 1:
-                    leaves.append(line)
+        def flush():
+            text = " ".join("".join(fragments).split())
+            if text:
+                leaves.append(text)
+            fragments.clear()
+
+        def visit(node):
+            if isinstance(node, Comment):
+                return
+            if isinstance(node, NavigableString):
+                fragments.append(str(node))
+                return
+            if node.name in boundaries:
+                flush()
+            if node.name in ("td", "th"):
+                fragments.append(" ")
+            for child in node.children:
+                visit(child)
+            if node.name in boundaries:
+                flush()
+
+        visit(container)
+        flush()
 
         return leaves
 

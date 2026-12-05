@@ -20,6 +20,7 @@ import json
 import uuid
 import datetime
 from typing import Dict, Any, List, Optional, Set
+from .verify_corpus_integrity import edge_ontology_violations
 from .models import (
     CrawlManifest, RawDocument, ParsedDocument, DocumentSection,
     DocumentLink, MediaMetadata, EntityMention, EntityMatchCandidate,
@@ -212,7 +213,7 @@ class CorpusStorage:
 
                     status = doc.get("validation_status", "VALIDATED")
                     status_dist[status] = status_dist.get(status, 0) + 1
-                    if status == "QUARANTINED":
+                    if status in ("QUARANTINED", "PARSE_FAILED"):
                         quarantine_count += 1
 
                     meta = doc.get("metadata_fields", {})
@@ -346,10 +347,10 @@ class CorpusStorage:
                     # Check ontology rules:
                     # 1) CREATED_BY must not point to article author
                     # 2) CURRENTLY_HELD_BY must be grounded
-                    pred = e.get("predicate")
-                    subj_type = e.get("subject_type")
-                    if pred == "CREATED_BY" and subj_type == "DOCUMENT":
-                        author_as_creator_count += 1
+                    doc = docs.get(e.get("provenance_doc_id"), {})
+                    author_error, custody_error = edge_ontology_violations(e, doc, sec_obj or {})
+                    author_as_creator_count += int(author_error)
+                    ungrounded_custody_count += int(custody_error)
 
         # FK Integrity metrics
         total_fk_refs = len(sections) + mention_count + edge_count
@@ -416,7 +417,9 @@ class CorpusStorage:
             kg_edge_count=edge_count,
             legacy_match_candidate_count=match_count,
             failure_count=failure_count,
-            quarantine_count=quarantine_count
+            quarantine_count=quarantine_count,
+            ontology_violations={"author_as_creator": author_as_creator_count,
+                                 "ungrounded_custody": ungrounded_custody_count}
         )
         self.save_quality_report(report)
         return report

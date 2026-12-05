@@ -83,7 +83,7 @@ class HeritageCorpusCrawler:
 
         # 1. Fetch Sitemap
         sitemap_url = "https://baotanglichsu.vn/Sitemap.aspx"
-        xml_text, status, _, _ = self.adapter.fetch_url(sitemap_url)
+        xml_text, status, _, _, _ = self.adapter.fetch_url(sitemap_url)
         if xml_text and status == 200:
             sm_urls = self.adapter.parse_sitemap(xml_text)
             for u in sm_urls:
@@ -104,7 +104,7 @@ class HeritageCorpusCrawler:
 
         # 2. Fetch VI & EN Homepages for Nav menus
         for home_url in ["https://baotanglichsu.vn/vi", "https://baotanglichsu.vn/en"]:
-            html_text, status, _, _ = self.adapter.fetch_url(home_url)
+            html_text, status, _, _, _ = self.adapter.fetch_url(home_url)
             if html_text and status == 200:
                 nav_cats = self.adapter.discover_nav_categories(html_text, home_url)
                 for cat in nav_cats:
@@ -129,7 +129,7 @@ class HeritageCorpusCrawler:
             hubs_to_probe = hubs_to_probe[:max_hubs]
 
         for hub_url in hubs_to_probe:
-            html_text, status, _, _ = self.adapter.fetch_url(hub_url)
+            html_text, status, _, _, _ = self.adapter.fetch_url(hub_url)
             if html_text and status == 200:
                 links_dict = self.adapter.extract_links_from_page(html_text, hub_url)
                 for art_url in links_dict.get("articles", []):
@@ -210,6 +210,7 @@ class HeritageCorpusCrawler:
             }
         )
         if not self.dry_run:
+            self.state.recover_stale_processing()
             self.storage.save_manifest(manifest)
 
         # 1. Enqueue seeds
@@ -257,16 +258,16 @@ class HeritageCorpusCrawler:
                     if self.max_discovery_pages and discovery_pages_processed >= self.max_discovery_pages:
                         continue
 
-                self.state.mark_processing(url)
                 manifest.attempted_urls += 1
 
                 # Fetch URL
-                html_text, status, headers, err = self.adapter.fetch_url(url)
+                html_text, status, headers, err, retry_after = self.adapter.fetch_url(url)
 
                 if err or not html_text:
                     manifest.failed_urls += 1
                     err_type = "HTTP_ERROR" if status and status >= 400 else "FETCH_FAILURE"
-                    self.state.mark_failed(url, "VNMH", err_type, err or "Unknown Error", http_status=status)
+                    self.state.mark_failed(url, "VNMH", err_type, err or "Unknown Error",
+                                           http_status=status, retry_after_seconds=retry_after)
                     if not self.dry_run:
                         self.storage.append_jsonl("crawl_failures", [CrawlFailure(
                             failure_id=f"FAIL-{uuid.uuid4().hex[:8]}",
@@ -343,7 +344,7 @@ class HeritageCorpusCrawler:
                     parsed_doc, sections, links, media = self.adapter.parse_article_page(html_text, url, retrieved_at)
 
                     # Stage 3: VALIDATION & QUARANTINE CHECK
-                    if parsed_doc.validation_status == "QUARANTINED":
+                    if parsed_doc.validation_status != "VALIDATED":
                         manifest.quarantined_urls += 1
                         self.storage.append_jsonl("parsed_documents", [parsed_doc])
                         self.state.mark_quarantined(doc_id, url, "VNMH", "; ".join(parsed_doc.quarantine_reasons))
@@ -393,7 +394,7 @@ class HeritageCorpusCrawler:
                         raw_files.append(os.path.join(root, f))
 
         # Filter by target_doc_ids if specified
-        target_set = set(target_doc_ids) if target_doc_ids else None
+        target_set = set(target_doc_ids) if target_doc_ids is not None else None
 
         processed_docs: List[ParsedDocument] = []
         all_sections = []
@@ -415,7 +416,7 @@ class HeritageCorpusCrawler:
             doc_id = data.get("doc_id")
             if not doc_id or doc_id in seen_doc_ids:
                 continue
-            if target_set and doc_id not in target_set:
+            if target_set is not None and doc_id not in target_set:
                 continue
 
             raw_html = data.get("raw_html") or ""
@@ -430,7 +431,7 @@ class HeritageCorpusCrawler:
             parsed_doc, sections, links, media = self.adapter.parse_article_page(raw_html, url, retrieved_at)
             processed_docs.append(parsed_doc)
 
-            if parsed_doc.validation_status != "QUARANTINED":
+            if parsed_doc.validation_status == "VALIDATED":
                 chunks = RAGPreparer.prepare_chunks(parsed_doc, sections)
                 mentions, edges = KGPreparer.extract_kg_candidates(parsed_doc, chunks)
                 matches = self.legacy_matcher.find_matches(parsed_doc)
@@ -443,10 +444,15 @@ class HeritageCorpusCrawler:
                 all_matches.extend(matches)
 
         # Atomically rewrite datasets
-        def _write_jsonl_clean(path_key: str, items: List[Any]):
+        def _write_jsonl_clean(path_key: str, items: List[Any], owner_field: str = "doc_id"):
             p = self.storage.paths[path_key]
             tmp = f"{p}.tmp.{os.getpid()}"
             with open(tmp, "w", encoding="utf-8") as f:
+                if target_set is not None and os.path.exists(p):
+                    with open(p, encoding="utf-8") as previous:
+                        for line in previous:
+                            if line.strip() and json.loads(line).get(owner_field) not in seen_doc_ids:
+                                f.write(line.rstrip("\n") + "\n")
                 for it in items:
                     d = it.to_dict() if hasattr(it, "to_dict") else it
                     f.write(json.dumps(d, ensure_ascii=False) + "\n")
@@ -454,11 +460,11 @@ class HeritageCorpusCrawler:
 
         _write_jsonl_clean("parsed_documents", processed_docs)
         _write_jsonl_clean("document_sections", all_sections)
-        _write_jsonl_clean("document_links", all_links)
+        _write_jsonl_clean("document_links", all_links, "source_doc_id")
         _write_jsonl_clean("media_metadata", all_media)
         _write_jsonl_clean("entity_mentions", all_mentions)
-        _write_jsonl_clean("kg_candidate_edges", all_edges)
-        _write_jsonl_clean("entity_match_candidates", all_matches)
+        _write_jsonl_clean("kg_candidate_edges", all_edges, "provenance_doc_id")
+        _write_jsonl_clean("entity_match_candidates", all_matches, "vnmh_doc_id")
 
         # Refresh in-memory seen cache in storage
         self.storage._seen_ids = {k: set() for k in self.storage.paths}

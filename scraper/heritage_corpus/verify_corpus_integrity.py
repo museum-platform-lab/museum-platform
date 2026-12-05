@@ -16,7 +16,19 @@ import sys
 import os
 import json
 import hashlib
+from datetime import datetime, timezone
 from typing import Dict, Any, List
+
+
+def edge_ontology_violations(edge, document, section):
+    target = edge.get("target_entity")
+    quote = edge.get("evidence_quote") or ""
+    author_as_creator = (edge.get("relation_type") == "CREATED_BY" and target
+                         and target == document.get("author"))
+    ungrounded_custody = (edge.get("relation_type") == "CURRENTLY_HELD_BY"
+                          and not (target and target in quote and quote in section.get("section_text", "")
+                                   and section.get("doc_id") == edge.get("provenance_doc_id")))
+    return bool(author_as_creator), ungrounded_custody
 
 
 def verify_corpus(data_dir: str, output_report_path: str = None) -> bool:
@@ -193,23 +205,16 @@ def verify_corpus(data_dir: str, output_report_path: str = None) -> bool:
                         errors.append(f"Edge {e_id} evidence_quote not found in section {sec_id}")
 
                 # Ontological checks
-                pred = e.get("predicate")
-                subj_type = e.get("subject_type")
-                obj_name = e.get("object_name", "")
-
-                # Author must NEVER be maker of artifact
-                if pred == "CREATED_BY":
-                    # Check if object is author of article
-                    doc_for_edge = docs.get(e.get("edge_id", "").split("-EDG-")[0])
-                    if doc_for_edge and doc_for_edge.get("author") and obj_name == doc_for_edge.get("author"):
-                        author_as_creator_violations += 1
-                        errors.append(f"Ontology violation: Author '{obj_name}' assigned as CREATED_BY artifact in {e_id}")
-
-                # Custody must be grounded
-                if pred == "CURRENTLY_HELD_BY":
-                    if not quote or len(quote) < 3:
-                        ungrounded_custody_violations += 1
-                        errors.append(f"Ungrounded custody relation in edge {e_id}")
+                doc_for_edge = docs.get(e.get("provenance_doc_id"))
+                if not doc_for_edge or not all(e.get(k) for k in ("relation_type", "source_entity_type", "target_entity")):
+                    errors.append(f"Missing document or required V2 ontology fields in edge {e_id}")
+                author_error, custody_error = edge_ontology_violations(e, doc_for_edge or {}, sec_obj or {})
+                if author_error:
+                    author_as_creator_violations += 1
+                    errors.append(f"Article author assigned as CREATED_BY in {e_id}")
+                if custody_error:
+                    ungrounded_custody_violations += 1
+                    errors.append(f"Ungrounded custody relation in edge {e_id}")
 
     print(f"Checked {len(edges)} KG edges: FKs valid={edge_fk_matches}, Quotes valid={edge_quote_matches}, Author-as-Creator={author_as_creator_violations}, Ungrounded custody={ungrounded_custody_violations}")
 
@@ -235,7 +240,7 @@ def verify_corpus(data_dir: str, output_report_path: str = None) -> bool:
     )
 
     result_data = {
-        "verified_at": "2026-11-09T12:00:00Z",
+        "verified_at": datetime.now(timezone.utc).isoformat(),
         "verdict": "PASS" if passed else "FAIL",
         "metrics": {
             "total_documents": len(docs),
